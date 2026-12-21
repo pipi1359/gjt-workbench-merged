@@ -1883,70 +1883,85 @@ function renderMonthlyReport(){
 /* ===== 国补备案价（独立加载 + 筛选 + 分页） ===== */
 let priceData=null, priceLoading=false, priceKw='', priceCat='', pricePage=1, priceCats=null;
 const PRICE_PAGE=100;
+const PRICE_VER='20261218a';          // 价格数据版本（改动数据时递增）
+const PRICE_BASE='price/';            // 分类价格文件目录
 const PRICE_TBL='gjt_price';          // Supabase 价格表
 const PRICE_ROW=1;                     // 单行存储整份价格 payload
 function priceHdrs(){ return {'apikey':SUPA_KEY,'Authorization':'Bearer '+SUPA_KEY}; }
 
-/* 从 Supabase 价格表拉取；未创建/失败则回退 price.json */
-function loadPriceFromCloud(){
-  return fetch(SUPA_URL+'/rest/v1/'+PRICE_TBL+'?select=payload&id=eq.'+PRICE_ROW,{headers:priceHdrs()})
-    .then(function(r){ if(!r.ok)throw new Error('HTTP '+r.status); return r.json(); })
-    .then(function(d){
-      if(d&&d.length&&d[0]&&d[0].payload&&d[0].payload.items&&d[0].payload.items.length){
-        var p=d[0].payload;
-        applyPrice(p);
-        return true;
-      }
-      return false;
-    })
-    .catch(function(){ return false; });
-}
-function loadPriceFromFile(){
-  return fetch('price.json?v=20261102',{cache:'no-cache'})
-    .then(function(r){ if(!r.ok)throw new Error('HTTP '+r.status); return r.json(); })
-    .then(function(d){ applyPrice(d); return true; })
-    .catch(function(){ return false; });
-}
-function applyPrice(d){
-  priceData=d;
-  var set={};
-  (d.items||[]).forEach(function(it){ if(it.c)set[it.c]=1; });
-  priceCats=Object.keys(set).sort();
-  // 若当前正处于数据视图，重新渲染价格区域；否则 renderPriceTab 在下次进入时生效
+/* ===== 备案价：索引 + 按分类分片加载（首屏只拉几 KB，手机端快很多） ===== */
+function priceInDataView(){
   var cur=(location.hash||'').replace('#','').split('&')[0]||'home';
-  if(cur==='data' && typeof renderData==='function') renderData();
-  else renderPriceTab();
+  return cur==='data';
 }
 function loadPrice(){
   if(priceLoading||priceData)return;
   priceLoading=true;
-  loadPriceFromCloud().then(function(ok){
-    if(!ok)return loadPriceFromFile();
-  }).then(function(ok){
-    priceLoading=false;
-    if(!ok)toast('价格表加载失败，请检查网络');
-  }).catch(function(){ priceLoading=false; });
+  fetch(PRICE_BASE+'index.json?v='+PRICE_VER,{cache:'no-cache'})
+    .then(function(r){ if(!r.ok)throw new Error('HTTP '+r.status); return r.json(); })
+    .then(function(d){
+      priceData={generated:d.generated,count:d.count,cats:d.cats||[],items:[],loaded:{},pending:{}};
+      priceCats=(d.cats||[]).map(function(x){return x[0];});
+      priceLoading=false;
+      if(priceInDataView()&&typeof renderData==='function')renderData();
+      ensurePriceCat(priceCat?(priceData.cats.filter(function(x){return x[0]===priceCat;})[0]||[])[2]||1:1);
+      ensurePriceAll();
+    })
+    .catch(function(){
+      priceLoading=false;
+      if(typeof toast==='function')toast('备案价索引加载失败，请检查网络后重试');
+    });
 }
-/* 自动同步：定时检测 Supabase 价格表版本（payload->>generated），变化则重新加载 */
+function ensurePriceCat(i){
+  if(!priceData||!i)return Promise.resolve();
+  if(priceData.loaded[i])return Promise.resolve();
+  if(priceData.pending[i])return priceData.pending[i];
+  var name=(priceData.cats.filter(function(x){return x[2]===i;})[0]||[])[0]||'';
+  var fn='c'+(i<10?'0':'')+i+'.json';
+  var p=fetch(PRICE_BASE+fn+'?v='+PRICE_VER,{cache:'no-cache'})
+    .then(function(r){ if(!r.ok)throw new Error('HTTP '+r.status); return r.json(); })
+    .then(function(d){
+      var cat=d.c||name;
+      (d.items||[]).forEach(function(row){
+        priceData.items.push({b:row[0],n:row[1],br:row[2],c:cat,m:row[3],u:row[4],p:row[5]});
+      });
+      priceData.loaded[i]=1;
+      delete priceData.pending[i];
+      if(priceInDataView()){try{renderPriceBody()}catch(e){}}
+    })
+    .catch(function(){ delete priceData.pending[i]; });
+  priceData.pending[i]=p;
+  return p;
+}
+/* 全部分类：4 路并发，逐个到达逐个渲染 */
+function ensurePriceAll(){
+  if(!priceData||priceData.allLoading)return;
+  priceData.allLoading=true;
+  var list=(priceData.cats||[]).map(function(x){return x[2];});
+  var idx=0;
+  function next(){
+    if(idx>=list.length)return;
+    var i=list[idx++];
+    ensurePriceCat(i).then(next,next);
+  }
+  for(var k=0;k<4;k++)next();
+}
+/* 自动同步：定期比对索引里的版本号，变了就重载分类数据 */
 function pollPrice(){
-  fetch(SUPA_URL+'/rest/v1/'+PRICE_TBL+'?select=payload->>generated&id=eq.'+PRICE_ROW,{headers:priceHdrs()})
+  fetch(PRICE_BASE+'index.json?ts='+Date.now(),{cache:'no-cache'})
     .then(function(r){ if(!r.ok)return; return r.json(); })
     .then(function(d){
-      if(d&&d.length&&d[0]&&d[0].generated){
-        var cur=d[0].generated;
-        if(priceData && cur && cur!==priceData.generated){
-          // 有新版本：重新拉取全量并刷新
-          loadPriceFromCloud().then(function(ok){
-            if(ok && typeof toast==='function')toast('🔄 国补备案价已自动更新到最新');
-          });
-        }
+      if(d&&d.generated&&priceData&&priceData.generated&&d.generated!==priceData.generated){
+        priceData=null;priceCats=null;priceLoading=false;
+        loadPrice();
+        if(typeof toast==='function')toast('🔄 国补备案价已自动更新到最新');
       }
     }).catch(function(){});
 }
 function renderPriceTab(){
   if(!priceData){
     loadPrice();
-    return '<div class="card" style="padding:30px;text-align:center;color:#8aa0c8">国补备案价表加载中…（约数 MB，首次稍慢）</div>';
+    return '<div class="card" style="padding:30px;text-align:center;color:#8aa0c8">国补备案价正在加载…（约 1 秒，无需等待全部数据）</div>';
   }
   var h='<div class="section-title"><span class="bar"></span>国补备案价</div>';
   h+='<div class="card" style="margin-bottom:10px;padding:10px 12px">';
@@ -1965,8 +1980,16 @@ function renderPriceTab(){
 function renderPriceBody(){
   var el=document.getElementById('price-body');
   if(!el)return;
+  if(!priceData){el.innerHTML='';return;}
+  /* 选了大类但该分类还没到位：先拉该分类 */
+  if(priceCat){
+    var hit=(priceData.cats||[]).filter(function(x){return x[0]===priceCat;})[0];
+    if(hit&&!priceData.loaded[hit[2]])ensurePriceCat(hit[2]);
+  }
   var items=priceData.items||[];
   var kw=priceKw.trim().toLowerCase().replace(/\s+/g,'');
+  var all=priceData.count||0, loaded=items.length;
+  if(kw&&loaded<all)ensurePriceAll();   // 关键词跨全库搜索：补全剩余分类
   var f=items.filter(function(it){
     if(priceCat&&it.c!==priceCat)return false;
     if(!kw)return true;
@@ -1977,7 +2000,8 @@ function renderPriceBody(){
   if(pricePage>pages)pricePage=1;
   var start=(pricePage-1)*PRICE_PAGE, slice=f.slice(start,start+PRICE_PAGE);
   var h='';
-  h+='<div style="font-size:12px;color:#8aa0c8;margin:6px 2px">共 '+total.toLocaleString()+' 条 · 第 '+pricePage+' / '+pages+' 页</div>';
+  var prog=(loaded<all)?' · 加载中 '+loaded.toLocaleString()+' / '+all.toLocaleString():'';
+  h+='<div style="font-size:12px;color:#8aa0c8;margin:6px 2px">共 '+total.toLocaleString()+' 条 · 第 '+pricePage+' / '+pages+' 页'+prog+'</div>';
   h+='<div class="card" style="overflow-x:auto;-webkit-overflow-scrolling:touch">';
   h+='<table class="report-table" style="min-width:820px"><thead><tr><th>商品条码</th><th>商品名称</th><th>商品品牌</th><th>商品分类</th><th>型号</th><th>单位</th><th>售价(元)</th></tr></thead><tbody>';
   slice.forEach(function(it){
